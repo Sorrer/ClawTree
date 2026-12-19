@@ -9,12 +9,8 @@ REPO="Sorrer/ClawTree"
 BINARY_NAME="clawtree"
 INSTALL_DIR="${CLAWTREE_INSTALL_DIR:-$HOME/.local/bin}"
 
-# Auth token for private repos — accepts GITHUB_TOKEN or GH_TOKEN
+# Auth token, only needed for private forks — accepts GITHUB_TOKEN or GH_TOKEN
 AUTH_TOKEN="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
-auth_header=()
-if [ -n "$AUTH_TOKEN" ]; then
-    auth_header=(-H "Authorization: token ${AUTH_TOKEN}")
-fi
 
 info()  { printf '\033[1;34m[info]\033[0m  %s\n' "$*"; }
 warn()  { printf '\033[1;33m[warn]\033[0m  %s\n' "$*"; }
@@ -41,15 +37,44 @@ detect_platform() {
     echo "${arch}-${os}"
 }
 
-get_release_tag() {
-    local tag="${1:-latest}"
+# curl against the GitHub API, sending the token if there is one. (Not an
+# array of optional arguments: expanding an empty array under `set -u` is an
+# error in bash 3.2, which is what macOS ships.)
+api_curl() {
+    if [ -n "$AUTH_TOKEN" ]; then
+        curl -fsSL -H "Authorization: token ${AUTH_TOKEN}" "$@"
+    else
+        curl -fsSL "$@"
+    fi
+}
 
-    if [ "$tag" = "latest" ]; then
-        tag="$(curl -fsSL "${auth_header[@]}" "https://api.github.com/repos/${REPO}/releases/latest" \
-            | grep '"tag_name"' | head -1 | cut -d'"' -f4)"
-        if [ -z "$tag" ]; then
-            error "No stable release found. Specify a version: curl ... | bash -s -- v0.1.0"
-        fi
+get_release_tag() {
+    local tag="${1:-latest}" url
+
+    if [ "$tag" != "latest" ]; then
+        echo "$tag"
+        return
+    fi
+
+    # github.com redirects /releases/latest to /releases/tag/<tag>. Unlike the
+    # API this has no 60-requests-an-hour limit and needs no token.
+    tag=""
+    url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' \
+        "https://github.com/${REPO}/releases/latest" 2>/dev/null)" || url=""
+    case "$url" in
+        */releases/tag/?*) tag="${url##*/releases/tag/}" ;;
+    esac
+
+    # Private forks: only the API, with a token, can see the releases.
+    if [ -z "$tag" ]; then
+        tag="$(api_curl "https://api.github.com/repos/${REPO}/releases/latest" \
+            | grep '"tag_name"' | head -1 | cut -d'"' -f4)" || tag=""
+    fi
+
+    if [ -z "$tag" ]; then
+        error "Couldn't look up the latest release of ${REPO} (see any curl error above).
+  Check your connection, or pick a version from https://github.com/${REPO}/releases
+  and pass it: curl ... | bash -s -- v0.1.0"
     fi
 
     echo "$tag"
@@ -65,12 +90,18 @@ download_and_install() {
 
     info "Downloading ${BINARY_NAME} ${tag} for ${platform}..."
 
-    if [ -n "$AUTH_TOKEN" ]; then
+    # Public repo: download directly from the release URL. Tried first even
+    # with a token set, since an expired one would make the API refuse.
+    local url="https://github.com/${REPO}/releases/download/${tag}/${archive}"
+    if curl -fSL --progress-bar -o "${tmpdir}/${archive}" "$url"; then
+        :
+    elif [ -n "$AUTH_TOKEN" ]; then
+        info "Direct download failed; trying the GitHub API with your token..."
         # Private repo: must use the API to download release assets.
         # The direct github.com download URL returns 404 for private repos
         # even with a token, because it expects browser session auth.
         local release_json asset_url
-        release_json="$(curl -fsSL "${auth_header[@]}" \
+        release_json="$(api_curl \
             "https://api.github.com/repos/${REPO}/releases/tags/${tag}")" \
             || error "Failed to fetch release info for tag '${tag}'."
 
@@ -88,16 +119,12 @@ download_and_install() {
   Check that a release artifact exists for platform '${platform}'."
         fi
 
-        if ! curl -fSL "${auth_header[@]}" -H "Accept: application/octet-stream" --progress-bar -o "${tmpdir}/${archive}" "$asset_url"; then
+        if ! api_curl -H "Accept: application/octet-stream" -o "${tmpdir}/${archive}" "$asset_url"; then
             error "Download failed for asset '${archive}' from release '${tag}'."
         fi
     else
-        # Public repo: download directly from the release URL
-        local url="https://github.com/${REPO}/releases/download/${tag}/${archive}"
-        if ! curl -fSL --progress-bar -o "${tmpdir}/${archive}" "$url"; then
-            error "Download failed. Check that a release exists for tag '${tag}' and platform '${platform}'.
+        error "Download failed. Check that a release exists for tag '${tag}' and platform '${platform}'.
   URL: ${url}"
-        fi
     fi
 
     info "Extracting..."

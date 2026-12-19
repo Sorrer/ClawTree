@@ -54,29 +54,45 @@ pub fn spawn_update_checker(event_tx: UnboundedSender<AppEvent>) {
         .ok();
 }
 
-/// Fetch the latest release tag from GitHub using curl.
+/// Find the latest release version. github.com redirects `/releases/latest`
+/// to `/releases/tag/<tag>`; reading that instead of the API avoids its limit
+/// of 60 anonymous requests an hour per IP address.
 fn fetch_latest_version() -> Option<String> {
     let output = std::process::Command::new("curl")
         .args([
-            "-sL",
+            "-fsSLI",
             "--max-time",
             "10",
-            "https://api.github.com/repos/Sorrer/ClawTree/releases/latest",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{url_effective}",
+            "https://github.com/Sorrer/ClawTree/releases/latest",
         ])
         .output()
         .ok()?;
 
-    if !output.status.success() {
-        return None;
+    let url = String::from_utf8_lossy(&output.stdout);
+    let version = output
+        .status
+        .success()
+        .then(|| version_from_release_url(&url))
+        .flatten();
+    if version.is_none() {
+        tracing::warn!(
+            "Update check: couldn't find the latest release: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
     }
+    version
+}
 
-    let body = String::from_utf8_lossy(&output.stdout);
-    let json: serde_json::Value = serde_json::from_str(&body).ok()?;
-    let tag = json.get("tag_name")?.as_str()?;
-
-    // Strip leading 'v' prefix if present
+/// `https://github.com/<repo>/releases/tag/v0.2.27` -> `0.2.27`. None for any
+/// other page (a repo without releases redirects to `/releases`).
+fn version_from_release_url(url: &str) -> Option<String> {
+    let (_, tag) = url.trim().rsplit_once("/releases/tag/")?;
     let version = tag.strip_prefix('v').unwrap_or(tag);
-    Some(version.to_string())
+    (!version.is_empty() && !version.contains('/')).then(|| version.to_string())
 }
 
 /// Returns true if `latest` is strictly newer than `current` using semver comparison.
@@ -312,6 +328,18 @@ fn replace_binary(new_binary: &std::path::Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_version_from_release_url() {
+        use version_from_release_url as v;
+        let base = "https://github.com/Sorrer/ClawTree/releases";
+        assert_eq!(v(&format!("{base}/tag/v0.2.27")).as_deref(), Some("0.2.27"));
+        assert_eq!(v(&format!("{base}/tag/1.0.0\n")).as_deref(), Some("1.0.0"));
+        assert_eq!(v(base), None);
+        assert_eq!(v(&format!("{base}/latest")), None);
+        assert_eq!(v(&format!("{base}/tag/")), None);
+        assert_eq!(v(""), None);
+    }
 
     #[test]
     fn test_version_is_newer() {
